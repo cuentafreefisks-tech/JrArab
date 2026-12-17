@@ -1,0 +1,1166 @@
+print("[JR] inicio")
+
+if _G.__JRTp then pcall(_G.__JRTp) end
+
+-- 1. Cargar la librería Rayfield
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Players             = game:GetService("Players")
+local UIS                 = game:GetService("UserInputService")
+local VIM                 = game:GetService("VirtualInputManager")
+local Workspace           = game:GetService("Workspace")
+local CoreGui             = game:GetService("CoreGui")
+local HttpService         = game:GetService("HttpService")
+local RbxAnalyticsService = game:GetService("RbxAnalyticsService")
+
+local player = Players.LocalPlayer
+if not player then
+	local n = 0
+	while not player and n < 100 do
+		task.wait(0.1)
+		player = Players.LocalPlayer
+		n = n + 1
+	end
+end
+if not player then return end
+
+local playerGui = player:WaitForChild("PlayerGui", 20)
+if not playerGui then return end
+
+------------------------------------------------------------------
+-- CONFIG & SISTEMA DE KEYS (DURACIÓN REAL POR KEY + DISPOSITIVO)
+------------------------------------------------------------------
+local FALLBACK_KEY_DURATION_SECONDS = 7 * 24 * 60 * 60 -- Respaldo si una key no especifica duración
+local PERSIST_FILE = "JR_KeySystem_Data.json"
+
+_G.__JRKeySystem = _G.__JRKeySystem or {
+	issuedKeys = {},     -- [key] = { createdAt = timestamp, durationSeconds = number, durationDays = number, activated = bool }
+	activatedKeys = {},  -- [key] = { activatedAt = timestamp, expiresAt = timestamp, durationDays = number, ownerDeviceId = string }
+	usedRandomCodes = {} -- [code] = true
+}
+
+local function canUseFileSystem()
+	return typeof(isfile) == "function"
+		and typeof(readfile) == "function"
+		and typeof(writefile) == "function"
+end
+
+local function saveKeySystemState()
+	if not canUseFileSystem() then return end
+	pcall(function()
+		local payload = {
+			issuedKeys = _G.__JRKeySystem.issuedKeys,
+			activatedKeys = _G.__JRKeySystem.activatedKeys,
+			usedRandomCodes = _G.__JRKeySystem.usedRandomCodes,
+		}
+		writefile(PERSIST_FILE, HttpService:JSONEncode(payload))
+	end)
+end
+
+local function loadKeySystemState()
+	if not canUseFileSystem() then return end
+	pcall(function()
+		if isfile(PERSIST_FILE) then
+			local raw = readfile(PERSIST_FILE)
+			local decoded = HttpService:JSONDecode(raw)
+			if typeof(decoded) == "table" then
+				if typeof(decoded.issuedKeys) == "table" then
+					_G.__JRKeySystem.issuedKeys = decoded.issuedKeys
+				end
+				if typeof(decoded.activatedKeys) == "table" then
+					_G.__JRKeySystem.activatedKeys = decoded.activatedKeys
+				end
+				if typeof(decoded.usedRandomCodes) == "table" then
+					_G.__JRKeySystem.usedRandomCodes = decoded.usedRandomCodes
+				end
+			end
+		end
+	end)
+end
+
+loadKeySystemState()
+
+local function getCurrentDeviceId()
+	local clientId = ""
+	pcall(function()
+		if RbxAnalyticsService and typeof(RbxAnalyticsService.GetClientId) == "function" then
+			clientId = tostring(RbxAnalyticsService:GetClientId() or "")
+		end
+	end)
+
+	local platformName = "Unknown"
+	pcall(function()
+		local plat = UIS:GetPlatform()
+		platformName = tostring(plat)
+	end)
+
+	local uid = tostring(player and player.UserId or 0)
+	if clientId ~= "" then
+		return clientId .. "|" .. platformName .. "|" .. uid
+	end
+	return "DEV|" .. platformName .. "|" .. uid
+end
+
+local currentDeviceId = getCurrentDeviceId()
+local activeKeyExpiresAt = nil
+local activeKeyDaysLabel = nil
+
+local function formatRemainingDHM(expiresAt)
+	local remaining = math.max(0, (tonumber(expiresAt) or 0) - os.time())
+	local days = math.floor(remaining / 86400)
+	local hours = math.floor((remaining % 86400) / 3600)
+	local minutes = math.floor((remaining % 3600) / 60)
+	return string.format("%d Dias-%02d horas-%02d min", days, hours, minutes)
+end
+
+local function formatDaysText(days)
+	local d = tonumber(days)
+	if not d or d <= 0 then return nil end
+	if d == 1 then return "1 día" end
+	return tostring(d) .. " días"
+end
+
+local function resolveIssuedDurationSeconds(issuedEntry)
+	if typeof(issuedEntry) == "table" then
+		local sec = tonumber(issuedEntry.durationSeconds)
+		if sec and sec > 0 then
+			return sec
+		end
+		local days = tonumber(issuedEntry.durationDays)
+		if days and days > 0 then
+			return days * 24 * 60 * 60
+		end
+	end
+	return FALLBACK_KEY_DURATION_SECONDS
+end
+
+local function buildWindowTitleWithTime()
+	if activeKeyExpiresAt then
+		return "JR | AUTO FARM | " .. formatRemainingDHM(activeKeyExpiresAt)
+	end
+	return "JR | AUTO FARM"
+end
+
+local function isValidKeyFormat(keyStr)
+	return string.match(keyStr, "^KEY%-[A-Z]+%-[A-Z]+$") ~= nil
+end
+
+local function validateAndActivateKey(rawInput)
+	local cleaned = string.upper(tostring(rawInput or ""):match("^%s*(.-)%s*$") or "")
+	if cleaned == "" or not isValidKeyFormat(cleaned) then
+		return false, "Formato inválido. Usa KEY-(letras)-(letras)."
+	end
+
+	local now = os.time()
+	local sys = _G.__JRKeySystem
+	local issued = sys.issuedKeys[cleaned]
+
+	-- Si ya fue activada anteriormente, revisar dueño (dispositivo) y vigencia real
+	local existingActivation = sys.activatedKeys[cleaned]
+	if existingActivation then
+		local ownerDevice = tostring(existingActivation.ownerDeviceId or "")
+		if ownerDevice ~= "" and ownerDevice ~= currentDeviceId then
+			return false, "Esa key ya le pertenece a alguien."
+		end
+
+		local expiresAt = tonumber(existingActivation.expiresAt) or 0
+		if now >= expiresAt then
+			local daysText = formatDaysText(existingActivation.durationDays or (issued and issued.durationDays))
+			return false, daysText and ("Esta key de " .. daysText .. " ya expiró.") or "Esta key ya expiró."
+		end
+
+		activeKeyExpiresAt = expiresAt
+		activeKeyDaysLabel = formatDaysText(existingActivation.durationDays or (issued and issued.durationDays))
+		local suffix = activeKeyDaysLabel and (" [" .. activeKeyDaysLabel .. "]") or ""
+		return true, "Key activa" .. suffix .. " (" .. formatRemainingDHM(expiresAt) .. ")."
+	end
+
+	-- Verificar que la key haya sido emitida por el generador y no repetida/forjada
+	if not issued then
+		return false, "Key no registrada o inválida."
+	end
+
+	-- Activar por primera vez según la duración real de esa key y vincular a este dispositivo
+	local durationSeconds = resolveIssuedDurationSeconds(issued)
+	local durationDays = tonumber(issued.durationDays) or math.max(1, math.floor(durationSeconds / 86400))
+	local expiresAt = now + durationSeconds
+
+	issued.activated = true
+	sys.activatedKeys[cleaned] = {
+		activatedAt = now,
+		expiresAt = expiresAt,
+		durationSeconds = durationSeconds,
+		durationDays = durationDays,
+		ownerDeviceId = currentDeviceId
+	}
+	saveKeySystemState()
+
+	activeKeyExpiresAt = expiresAt
+	activeKeyDaysLabel = formatDaysText(durationDays)
+
+	return true, "Key activada por " .. (activeKeyDaysLabel or "tiempo asignado") .. " (" .. formatRemainingDHM(expiresAt) .. ")."
+end
+
+local KEYWORDS = {
+	"delivery", "entrega", "deliver", "dropoff", "drop off", "destination",
+	"destino", "objetivo", "objective", "waypoint", "checkpoint", "marker",
+	"target", "punto", "recoger", "pickup", "paquete", "package",
+}
+local EXCLUDE = {
+	"spawn", "origin", "camera", "shop", "tienda", "base", "decor",
+	"tree", "arbol", "grass", "pasto", "house", "casa",
+}
+
+local DELIVERY_PROMPT_TEXT = "entregar pedido"
+local PROMPT_SEARCH_RADIUS = 45
+
+-- >>> ASIENTO SOLO EN EL TRANSCURSO (NO AL INICIAR NI AL LLEGAR)
+local SEAT_TP_DURATION   = 0.2
+local SEAT_OFFSET_Y      = -1.5
+local STABLE_CHECK_TIME  = 1.5
+local RETRY_GAP_TIME     = 0.4
+
+local SHOP_POS           = Vector3.new(1545.1, 255.3, -528.9)
+local ATM_POS            = Vector3.new(1224.5, 254.6, -558.3)
+local CLICK_FIRST        = Vector2.new(682, 374)
+
+local ATM_CLICK_FIRST    = Vector2.new(675, 358)
+local ATM_SLIDE_START    = Vector2.new(865, 371)
+local ATM_SLIDE_END      = Vector2.new(916, 370)
+local ATM_CLICK_LAST     = Vector2.new(761, 453)
+
+local LEVEL_CLICKS = {
+	["Nvl 1+"]  = Vector2.new(516, 459),
+	["Nvl 10+"] = Vector2.new(627, 457),
+	["Nvl 25+"] = Vector2.new(739, 456),
+	["Nvl 45+"] = Vector2.new(852, 457),
+}
+local LEVEL_ORDER = { "Nvl 1+", "Nvl 10+", "Nvl 25+", "Nvl 45+" }
+
+local BANK_EVERY_CYCLES  = 15
+
+local TP_UP              = 2
+local ARRIVE_RADIUS      = 14
+local MAX_RANGE          = 5000
+local MIN_SCORE          = 60
+
+local running = false
+local selectedLevel = "Nvl 1+"
+local autoBankEnabled = false
+local completedCycles = 0
+local activeTempSeat = nil
+local dragConnections = {}
+local mainUiLoaded = false
+local uiAlive = false
+
+local function notify(title, content, duration)
+	pcall(function()
+		Rayfield:Notify({
+			Title = title,
+			Content = content,
+			Duration = duration or 3
+		})
+	end)
+end
+
+local function waitInterruptible(seconds)
+	local elapsed = 0
+	while running and elapsed < seconds do
+		local dt = math.min(0.05, seconds - elapsed)
+		task.wait(dt)
+		elapsed = elapsed + dt
+	end
+	return running
+end
+
+local function zeroCharacterVelocity(char)
+	if not char then return end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") then
+			pcall(function()
+				d.AssemblyLinearVelocity = Vector3.zero
+				d.AssemblyAngularVelocity = Vector3.zero
+			end)
+		end
+	end
+end
+
+local function cleanupTempSeat()
+	if activeTempSeat and activeTempSeat.Parent then
+		pcall(function() activeTempSeat:Destroy() end)
+	end
+	activeTempSeat = nil
+end
+
+local function cleanupDragConnections()
+	for _, conn in ipairs(dragConnections) do
+		pcall(function() conn:Disconnect() end)
+	end
+	dragConnections = {}
+end
+
+------------------------------------------------------------------
+-- ENTRADAS FORZADAS: CLICK, SLIDE HORIZONTAL Y TECLA E
+------------------------------------------------------------------
+local function forceClickAt(vec2)
+	if not vec2 then return end
+	local x, y = vec2.X, vec2.Y
+	pcall(function()
+		VIM:SendMouseMoveEvent(x, y, game)
+	end)
+	task.wait(0.03)
+	pcall(function()
+		VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+	end)
+	task.wait(0.05)
+	pcall(function()
+		VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+	end)
+end
+
+local function forceHorizontalSlide(startVec2, endVec2, steps, stepDelay)
+	if not startVec2 or not endVec2 then return end
+	local totalSteps = math.max(2, steps or 12)
+	local delay = stepDelay or 0.02
+
+	pcall(function()
+		VIM:SendMouseMoveEvent(startVec2.X, startVec2.Y, game)
+	end)
+	task.wait(0.04)
+	pcall(function()
+		VIM:SendMouseButtonEvent(startVec2.X, startVec2.Y, 0, true, game, 1)
+	end)
+	task.wait(0.04)
+
+	for i = 1, totalSteps do
+		if not running then break end
+		local alpha = i / totalSteps
+		local curX = startVec2.X + (endVec2.X - startVec2.X) * alpha
+		local curY = startVec2.Y + (endVec2.Y - startVec2.Y) * alpha
+		pcall(function()
+			VIM:SendMouseMoveEvent(curX, curY, game)
+		end)
+		task.wait(delay)
+	end
+
+	pcall(function()
+		VIM:SendMouseButtonEvent(endVec2.X, endVec2.Y, 0, false, game, 1)
+	end)
+end
+
+local function tapKeyE()
+	pcall(function()
+		VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+	end)
+	task.wait(0.05)
+	pcall(function()
+		VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+	end)
+end
+
+local function holdKeyE(duration)
+	pcall(function()
+		VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+	end)
+	local elapsed = 0
+	while running and elapsed < duration do
+		local dt = math.min(0.05, duration - elapsed)
+		task.wait(dt)
+		elapsed = elapsed + dt
+	end
+	pcall(function()
+		VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+	end)
+end
+
+------------------------------------------------------------------
+-- ARRASTRAR RAYFIELD DESDE CUALQUIER PARTE + ACTUALIZAR TÍTULO
+------------------------------------------------------------------
+local function getUiContainers()
+	local list = { CoreGui, playerGui }
+	if typeof(gethui) == "function" then
+		local ok, hui = pcall(gethui)
+		if ok and hui then
+			table.insert(list, 1, hui)
+		end
+	end
+	return list
+end
+
+local function findRayfieldRootFrame()
+	for _, container in ipairs(getUiContainers()) do
+		local ok, found = pcall(function()
+			for _, guiObj in ipairs(container:GetChildren()) do
+				if guiObj:IsA("ScreenGui") then
+					for _, desc in ipairs(guiObj:GetDescendants()) do
+						if desc:IsA("Frame") and desc.Visible then
+							local sz = desc.AbsoluteSize
+							if sz.X >= 320 and sz.Y >= 220 then
+								return desc
+							end
+						end
+					end
+				end
+			end
+			return nil
+		end)
+		if ok and found then
+			return found
+		end
+	end
+	return nil
+end
+
+local function updateWindowTitleLabels(newTitle)
+	for _, container in ipairs(getUiContainers()) do
+		pcall(function()
+			for _, guiObj in ipairs(container:GetChildren()) do
+				if guiObj:IsA("ScreenGui") then
+					for _, desc in ipairs(guiObj:GetDescendants()) do
+						if desc:IsA("TextLabel") then
+							local txt = tostring(desc.Text or "")
+							if string.find(txt, "JR | AUTO FARM", 1, true) then
+								desc.Text = newTitle
+							end
+						end
+					end
+				end
+			end
+		end)
+	end
+end
+
+local function startCountdownTitleLoop()
+	if not activeKeyExpiresAt then return end
+	task.spawn(function()
+		while uiAlive and activeKeyExpiresAt do
+			local titleText = buildWindowTitleWithTime()
+			updateWindowTitleLabels(titleText)
+			if os.time() >= activeKeyExpiresAt then
+				running = false
+				releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+				notify("Key Expirada", "Tu key ha vencido.", 4)
+				break
+			end
+			task.wait(15)
+		end
+	end)
+end
+
+local function enableFullDragOnRayfield()
+	cleanupDragConnections()
+
+	task.spawn(function()
+		local targetFrame = nil
+		for _ = 1, 60 do
+			targetFrame = findRayfieldRootFrame()
+			if targetFrame then break end
+			task.wait(0.1)
+		end
+
+		if not targetFrame then return end
+
+		while targetFrame.Parent and targetFrame.Parent:IsA("Frame") do
+			local parentSz = targetFrame.Parent.AbsoluteSize
+			if parentSz.X >= 320 and parentSz.Y >= 220 and parentSz.X <= 900 and parentSz.Y <= 700 then
+				targetFrame = targetFrame.Parent
+			else
+				break
+			end
+		end
+
+		local dragging = false
+		local dragStart = nil
+		local startPos = nil
+
+		local function isPress(input)
+			return input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch
+		end
+
+		local function isMove(input)
+			return input.UserInputType == Enum.UserInputType.MouseMovement
+				or input.UserInputType == Enum.UserInputType.Touch
+		end
+
+		local function bindDragTo(guiObject)
+			local conn = guiObject.InputBegan:Connect(function(input)
+				if not isPress(input) then return end
+				dragging = true
+				dragStart = input.Position
+				startPos = targetFrame.Position
+			end)
+			table.insert(dragConnections, conn)
+		end
+
+		bindDragTo(targetFrame)
+
+		for _, desc in ipairs(targetFrame:GetDescendants()) do
+			if desc:IsA("GuiObject")
+				and not desc:IsA("TextButton")
+				and not desc:IsA("ImageButton")
+				and not desc:IsA("TextBox") then
+				bindDragTo(desc)
+			end
+		end
+
+		table.insert(dragConnections, UIS.InputChanged:Connect(function(input)
+			if not dragging or not isMove(input) or not dragStart or not startPos then return end
+			local delta = input.Position - dragStart
+			if delta.Magnitude > 2 then
+				targetFrame.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
+			end
+		end))
+
+		table.insert(dragConnections, UIS.InputEnded:Connect(function(input)
+			if isPress(input) then
+				dragging = false
+			end
+		end))
+	end)
+end
+
+------------------------------------------------------------------
+-- VEHICULO, ASIENTO TEMPORAL Y TP VERIFICADO (SIN GLITCHES)
+------------------------------------------------------------------
+local function vehicleOf(hum)
+	if not hum or not hum.Sit then return nil end
+	local seat = hum.SeatPart
+	if not seat or not seat.Parent then return nil end
+	local model = seat:FindFirstAncestorOfClass("Model")
+	if model then return model end
+	local par = seat.Parent
+	if par and par:IsA("Model") then return par end
+	return nil
+end
+
+local function getCharacterReachOrigin()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local veh = vehicleOf(hum)
+	if veh then
+		return veh:GetPivot().Position
+	elseif root then
+		return root.Position
+	elseif char then
+		local ok, piv = pcall(function() return char:GetPivot().Position end)
+		if ok then return piv end
+	end
+	return nil
+end
+
+local function getCurrentPos()
+	return getCharacterReachOrigin()
+end
+
+local function createTempSeat(hum, root)
+	cleanupTempSeat()
+	local seat = Instance.new("Seat")
+	seat.Name = "JRTempSeat"
+	seat.Size = Vector3.new(2, 0.5, 2)
+	seat.Transparency = 1
+	seat.CanCollide = false
+	seat.Anchored = true
+	seat.AssemblyLinearVelocity = Vector3.zero
+	seat.AssemblyAngularVelocity = Vector3.zero
+	seat.CFrame = root.CFrame * CFrame.new(0, SEAT_OFFSET_Y, 0)
+	seat.Parent = Workspace
+	activeTempSeat = seat
+
+	if hum then
+		pcall(function()
+			hum.PlatformStand = false
+			hum:ChangeState(Enum.HumanoidStateType.Seated)
+			hum.Sit = true
+			seat:Sit(hum)
+		end)
+	end
+
+	return seat
+end
+
+local function releaseTempSeat(hum)
+	cleanupTempSeat()
+	if hum then
+		pcall(function()
+			hum.Sit = false
+			hum.PlatformStand = false
+			hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+	end
+end
+
+local function teleportOnce(pos)
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not root then return false end
+
+	pcall(function()
+		root.Anchored = false
+	end)
+	zeroCharacterVelocity(char)
+
+	local seat = createTempSeat(hum, root)
+	local elapsed = 0
+	local step = 0.05
+
+	while running and elapsed < SEAT_TP_DURATION do
+		char = player.Character
+		root = char and char:FindFirstChild("HumanoidRootPart")
+		hum = char and char:FindFirstChildOfClass("Humanoid")
+		if not root or not seat or not seat.Parent then break end
+
+		pcall(function()
+			seat.Anchored = true
+			seat.AssemblyLinearVelocity = Vector3.zero
+			seat.AssemblyAngularVelocity = Vector3.zero
+			seat.CFrame = root.CFrame * CFrame.new(0, SEAT_OFFSET_Y, 0)
+			zeroCharacterVelocity(char)
+		end)
+
+		task.wait(step)
+		elapsed = elapsed + step
+	end
+
+	releaseTempSeat(hum)
+	if not running then return false end
+
+	char = player.Character
+	root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return false end
+
+	pcall(function()
+		root.Anchored = false
+		root.CFrame = CFrame.new(pos)
+		zeroCharacterVelocity(char)
+	end)
+
+	return true
+end
+
+local function teleportAndHoldStable(targetPos, radius)
+	local checkRadius = radius or ARRIVE_RADIUS
+	if not targetPos or not running then return false end
+
+	while running do
+		local nowPos = getCurrentPos()
+		if not nowPos then
+			if not waitInterruptible(0.25) then return false end
+		else
+			if (nowPos - targetPos).Magnitude > checkRadius then
+				teleportOnce(targetPos)
+			end
+
+			local stableElapsed = 0
+			local bounced = false
+			while running and stableElapsed < STABLE_CHECK_TIME do
+				local dt = math.min(0.1, STABLE_CHECK_TIME - stableElapsed)
+				if not waitInterruptible(dt) then
+					releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+					return false
+				end
+				stableElapsed = stableElapsed + dt
+
+				local checkPos = getCurrentPos()
+				if not checkPos or (checkPos - targetPos).Magnitude > checkRadius then
+					bounced = true
+					print("[Automático Drive] TP devuelto o alterado; reintentando y congelando tiempos...")
+					break
+				end
+			end
+
+			if not running then
+				releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+				return false
+			end
+
+			if not bounced then
+				local finalPos = getCurrentPos()
+				if finalPos and (finalPos - targetPos).Magnitude <= checkRadius then
+					return true
+				end
+			end
+
+			if not waitInterruptible(RETRY_GAP_TIME) then
+				releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+				return false
+			end
+		end
+	end
+
+	releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+	return false
+end
+
+------------------------------------------------------------------
+-- AUTO GUARDAR DINERO (CADA 15 BUCLES)
+------------------------------------------------------------------
+local function performAutoBankOnce()
+	local atmLanding = ATM_POS + Vector3.new(0, TP_UP, 0)
+	print("[AutoBank] 15 bucles completados; yendo a guardar dinero...")
+
+	if not teleportAndHoldStable(atmLanding, ARRIVE_RADIUS) then return false end
+	if not waitInterruptible(0.4) then return false end
+
+	tapKeyE()
+	if not running then return false end
+	if not waitInterruptible(0.6) then return false end
+
+	-- 1. Primer click
+	forceClickAt(ATM_CLICK_FIRST)
+	if not waitInterruptible(0.6) then return false end
+
+	-- 2. Penúltimo paso: slide horizontal de (865, 371) a (916, 370)
+	forceHorizontalSlide(ATM_SLIDE_START, ATM_SLIDE_END, 12, 0.02)
+	if not running then return false end
+	if not waitInterruptible(0.6) then return false end
+
+	-- 3. Último paso: 1 solo click en (761, 453)
+	forceClickAt(ATM_CLICK_LAST)
+	if not waitInterruptible(0.6) then return false end
+
+	return running
+end
+
+------------------------------------------------------------------
+-- DESTINO DEL JUEGO Y ENTREGA POR ALCANCE DEL PERSONAJE (SIN DEPENDER DE CÁMARA)
+------------------------------------------------------------------
+local function scoreName(name)
+	local n = string.lower(name)
+	local s = 0
+	for _, k in ipairs(KEYWORDS) do
+		if string.find(n, k, 1, true) then s = s + 40 end
+	end
+	for _, k in ipairs(EXCLUDE) do
+		if string.find(n, k, 1, true) then s = s - 25 end
+	end
+	return s
+end
+
+local function findDestination()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local veh = vehicleOf(hum)
+
+	local origin = root and root.Position
+	if veh then
+		origin = veh:GetPivot().Position
+	end
+
+	local best = nil
+	local bestScore = MIN_SCORE
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("BasePart") and obj ~= root and obj.Name ~= "Terrain" then
+			local s = scoreName(obj.Name)
+
+			local par = obj.Parent
+			if par and par ~= Workspace and par.Name then
+				local pn = string.lower(par.Name)
+				for _, k in ipairs(KEYWORDS) do
+					if string.find(pn, k, 1, true) then
+						s = s + 30
+						break
+					end
+				end
+			end
+
+			if obj:FindFirstChildOfClass("Highlight") then s = s + 60 end
+			if obj:FindFirstChildOfClass("ProximityPrompt") then s = s + 50 end
+			if obj:FindFirstChildOfClass("Beam") then s = s + 30 end
+
+			if obj.Transparency < 0.95 then s = s + 10 else s = s - 10 end
+			if char and obj:IsDescendantOf(char) then s = s - 100 end
+			if veh and obj:IsDescendantOf(veh) then s = s - 100 end
+
+			if origin then
+				local dist = (obj.Position - origin).Magnitude
+				if dist > MAX_RANGE then s = s - 80 end
+				if dist < 6 then s = s - 30 end
+				s = s + math.clamp(dist / 250, 0, 20)
+			end
+
+			if s > bestScore then
+				bestScore = s
+				best = obj
+			end
+		end
+	end
+
+	return best
+end
+
+local function getPromptWorldPos(prompt)
+	local ok, pos = pcall(function()
+		local par = prompt.Parent
+		if par and par:IsA("BasePart") then
+			return par.Position
+		elseif par and par:IsA("Attachment") then
+			return par.WorldPosition
+		elseif par and par:IsA("Model") then
+			return par:GetPivot().Position
+		end
+		return nil
+	end)
+	return ok and pos or nil
+end
+
+local function findDeliverOrderPromptByCharacterReach(targetPos)
+	local charPos = getCharacterReachOrigin()
+	if not charPos then return nil end
+
+	local bestPrompt = nil
+	local bestDist = math.huge
+
+	for _, obj in ipairs(Workspace:GetDescendants()) do
+		if obj:IsA("ProximityPrompt") and obj.Enabled then
+			local actionText = string.lower(tostring(obj.ActionText or ""))
+			local objectText = string.lower(tostring(obj.ObjectText or ""))
+			local isDeliverMatch = string.find(actionText, DELIVERY_PROMPT_TEXT, 1, true) ~= nil
+				or string.find(objectText, DELIVERY_PROMPT_TEXT, 1, true) ~= nil
+
+			local pPos = getPromptWorldPos(obj)
+			local charDist = pPos and (pPos - charPos).Magnitude or math.huge
+			local targetDist = (pPos and targetPos) and (pPos - targetPos).Magnitude or math.huge
+
+			if isDeliverMatch and (charDist <= PROMPT_SEARCH_RADIUS or targetDist <= PROMPT_SEARCH_RADIUS or not pPos) then
+				if charDist < bestDist then
+					bestDist = charDist
+					bestPrompt = obj
+				end
+			elseif not bestPrompt and (charDist <= 18 or targetDist <= 18) then
+				if charDist < bestDist then
+					bestDist = charDist
+					bestPrompt = obj
+				end
+			end
+		end
+	end
+
+	return bestPrompt
+end
+
+local function holdDeliverInteractionByCharacterReach(destPos)
+	local prompt = findDeliverOrderPromptByCharacterReach(destPos)
+	local holdDuration = 2.0
+	local startedHold = false
+
+	if prompt then
+		pcall(function()
+			if typeof(prompt.InputHoldBegin) == "function" then
+				prompt:InputHoldBegin()
+				startedHold = true
+			end
+		end)
+	end
+
+	holdKeyE(holdDuration)
+
+	if prompt then
+		pcall(function()
+			if startedHold and typeof(prompt.InputHoldEnd) == "function" then
+				prompt:InputHoldEnd()
+			end
+		end)
+		pcall(function()
+			if running and prompt.Parent and prompt.Enabled and typeof(fireproximityprompt) == "function" then
+				fireproximityprompt(prompt)
+			end
+		end)
+	end
+
+	return true
+end
+
+------------------------------------------------------------------
+-- BUCLE PRINCIPAL DE COMPRA + TP + REGRESO + AUTO GUARDAR CADA 15 BUCLES
+------------------------------------------------------------------
+local function loop()
+	local shopLanding = SHOP_POS + Vector3.new(0, TP_UP, 0)
+	local startedJob = false
+	completedCycles = 0
+
+	while running do
+		-- 1. TP a 1545.1, 255.3, -528.9
+		if not teleportAndHoldStable(shopLanding, ARRIVE_RADIUS) then break end
+		if not waitInterruptible(1.0) then break end
+
+		-- 2. Click inicial en (682, 374) solo una vez para empezar el trabajo
+		if not startedJob then
+			forceClickAt(CLICK_FIRST)
+			startedJob = true
+			if not waitInterruptible(1.0) then break end
+		end
+
+		-- 3. Mantener E durante 2 segundos
+		holdKeyE(2.0)
+		if not running then break end
+		if not waitInterruptible(1.0) then break end
+
+		-- 4. Click según nivel seleccionado
+		local lvlCoord = LEVEL_CLICKS[selectedLevel] or LEVEL_CLICKS["Nvl 1+"]
+		forceClickAt(lvlCoord)
+		if not waitInterruptible(1.0) then break end
+
+		-- 5. TP literal en medio de donde indica el juego (con asiento en el transcurso)
+		local dest = findDestination()
+		local destPos = nil
+		if dest and dest.Parent then
+			pcall(function() destPos = dest.Position end)
+		end
+
+		if destPos then
+			local destCenter = destPos + Vector3.new(0, TP_UP, 0)
+
+			print(("[Automático Drive] destino: %s"):format(tostring(dest and dest:GetFullName() or destPos)))
+			if not teleportAndHoldStable(destCenter, ARRIVE_RADIUS) then break end
+		else
+			print("[Automático Drive] sin destino detectado, continuando secuencia...")
+		end
+
+		-- 6. En la entrega: mantiene E por 2s al alcance del personaje sin depender de cámara ni trabar
+		holdDeliverInteractionByCharacterReach(destPos)
+		if not running then break end
+
+		-- 7. Esperar 1 segundo y regresar a 1545.1, 255.3, -528.9 con TP y detección de rebote
+		if not waitInterruptible(1.0) then break end
+		if not teleportAndHoldStable(shopLanding, ARRIVE_RADIUS) then break end
+
+		-- Cuenta 1 bucle completado y ejecuta guardado de dinero cada 15 bucles si está activado
+		completedCycles = completedCycles + 1
+		if autoBankEnabled and completedCycles >= BANK_EVERY_CYCLES then
+			completedCycles = 0
+			if not performAutoBankOnce() then break end
+		end
+	end
+
+	releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+end
+
+local function setRunning(state)
+	if running == state then return end
+	if state and activeKeyExpiresAt and os.time() >= activeKeyExpiresAt then
+		notify("Key Expirada", "Tu key ya venció.", 3)
+		return
+	end
+	running = state
+
+	if running then
+		completedCycles = 0
+		notify("JR Automático Drive", "Activado (" .. selectedLevel .. ").", 2.5)
+		task.spawn(function() pcall(loop) end)
+	else
+		releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+		notify("JR Automático Drive", "Desactivado.", 2)
+	end
+end
+
+------------------------------------------------------------------
+-- INTERFAZ PRINCIPAL RAYFIELD (DESPUÉS DE ACTIVAR KEY)
+------------------------------------------------------------------
+local function openMainRayfieldUI()
+	if mainUiLoaded then return end
+	mainUiLoaded = true
+	uiAlive = true
+
+	local initialTitle = buildWindowTitleWithTime()
+
+	local Window = Rayfield:CreateWindow({
+		Name = initialTitle,
+		LoadingTitle = "Cargando JR...",
+		LoadingSubtitle = "Rayfield UI",
+		ConfigurationSaving = {
+			Enabled = true,
+			FolderName = "JRRayfieldConfig",
+			FileName = "JRConfig"
+		},
+		KeySystem = false
+	})
+
+	local MainTab = Window:CreateTab("Principal", 4483362458)
+	MainTab:CreateSection("Automático Drive")
+
+	local AutoTpToggle = MainTab:CreateToggle({
+		Name = "Automatico Drive",
+		CurrentValue = false,
+		Flag = "JRAutoDriveToggle",
+		Callback = function(Value)
+			setRunning(Value)
+		end,
+	})
+
+	local levelExpanded = false
+	local levelButtons = {}
+
+	local function formatLevelHeaderText()
+		local arrow = levelExpanded and "▲" or "▼"
+		return "Nivel de Compra (" .. selectedLevel .. ")          " .. arrow
+	end
+
+	local ExpandHeaderButton = MainTab:CreateButton({
+		Name = formatLevelHeaderText(),
+		Callback = function()
+			levelExpanded = not levelExpanded
+			pcall(function()
+				ExpandHeaderButton:Set(formatLevelHeaderText())
+			end)
+			for _, btn in ipairs(levelButtons) do
+				pcall(function()
+					btn.Button.Visible = levelExpanded
+				end)
+			end
+		end,
+	})
+
+	local function refreshLevelLabels()
+		for _, entry in ipairs(levelButtons) do
+			local prefix = (entry.lvl == selectedLevel) and "●  " or "○  "
+			pcall(function()
+				entry.Button:Set(prefix .. entry.lvl)
+			end)
+		end
+		pcall(function()
+			ExpandHeaderButton:Set(formatLevelHeaderText())
+		end)
+	end
+
+	for _, lvlName in ipairs(LEVEL_ORDER) do
+		local lvlBtn = MainTab:CreateButton({
+			Name = ((lvlName == selectedLevel) and "●  " or "○  ") .. lvlName,
+			Callback = function()
+				selectedLevel = lvlName
+				refreshLevelLabels()
+				notify("Nivel Seleccionado", lvlName, 2)
+			end,
+		})
+		pcall(function()
+			lvlBtn.Button.Visible = false
+		end)
+		table.insert(levelButtons, { lvl = lvlName, Button = lvlBtn })
+	end
+
+	MainTab:CreateSection("Auto Guardar Dinero")
+
+	MainTab:CreateToggle({
+		Name = "Auto Guardar Dinero",
+		CurrentValue = false,
+		Flag = "JRAutoBankToggle",
+		Callback = function(Value)
+			autoBankEnabled = Value
+			notify("Auto Guardar Dinero", Value and "Activado (cada 15 bucles)." or "Desactivado.", 2)
+		end,
+	})
+
+	local ConfigTab = Window:CreateTab("Ajustes", 4483362458)
+	ConfigTab:CreateSection("Control")
+
+	ConfigTab:CreateButton({
+		Name = "Detener Automático Drive",
+		Callback = function()
+			setRunning(false)
+			pcall(function() AutoTpToggle:Set(false) end)
+		end,
+	})
+
+	ConfigTab:CreateButton({
+		Name = "Cerrar Interfaz",
+		Callback = function()
+			uiAlive = false
+			running = false
+			releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+			cleanupDragConnections()
+			pcall(function() Rayfield:Destroy() end)
+		end,
+	})
+
+	enableFullDragOnRayfield()
+	task.wait(0.2)
+	updateWindowTitleLabels(buildWindowTitleWithTime())
+	startCountdownTitleLoop()
+
+	_G.__JRTp = function()
+		uiAlive = false
+		running = false
+		releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+		cleanupDragConnections()
+		pcall(function() Rayfield:Destroy() end)
+	end
+end
+
+------------------------------------------------------------------
+-- VENTANA RAYFIELD DE ACTIVACIÓN DE KEY (DURACIÓN REAL + 1 DISPOSITIVO)
+------------------------------------------------------------------
+local function openKeyActivationRayfieldUI()
+	local enteredKey = ""
+	local unlocked = false
+	uiAlive = true
+
+	local AuthWindow = Rayfield:CreateWindow({
+		Name = "JR | Activar Key",
+		LoadingTitle = "Verificando key...",
+		LoadingSubtitle = "1, 2, 3 o 7 días • 1 dispositivo",
+		ConfigurationSaving = {
+			Enabled = false
+		},
+		KeySystem = false
+	})
+
+	local AuthTab = AuthWindow:CreateTab("Key", 4483362458)
+	AuthTab:CreateSection("Activar Key")
+
+	AuthTab:CreateInput({
+		Name = "Ingresar Key",
+		PlaceholderText = "KEY-XXXX-YYYY",
+		RemoveTextAfterFocusLost = false,
+		Callback = function(Text)
+			enteredKey = tostring(Text or "")
+		end,
+	})
+
+	local function tryUnlock()
+		if unlocked then return end
+		local ok, msg = validateAndActivateKey(enteredKey)
+		if ok then
+			unlocked = true
+			notify("Acceso Concedido", msg, 3)
+			pcall(function() AuthWindow:Destroy() end)
+			task.wait(0.15)
+			openMainRayfieldUI()
+		else
+			if msg == "Esa key ya le pertenece a alguien." then
+				notify("Key En Uso", msg, 3.5)
+			else
+				notify("Key No Válida", msg, 3)
+			end
+		end
+	end
+
+	AuthTab:CreateButton({
+		Name = "Activar Key",
+		Callback = function()
+			tryUnlock()
+		end,
+	})
+
+	enableFullDragOnRayfield()
+
+	_G.__JRTp = function()
+		uiAlive = false
+		running = false
+		releaseTempSeat(player.Character and player.Character:FindFirstChildOfClass("Humanoid"))
+		cleanupDragConnections()
+		pcall(function() AuthWindow:Destroy() end)
+		pcall(function() Rayfield:Destroy() end)
+	end
+end
+
+openKeyActivationRayfieldUI()
+print("[JR] listo (esperando key)")
